@@ -2,9 +2,9 @@
 
 Runs one command and looks after it: writes its output to a log, keeps the last bytes in memory, and stops it and the processes it started when a time limit passes. Tested on macOS arm64 with Blood 0.0.26. Untested on Linux.
 
-    blood pkg add github:heyjawrsh/supervise@v0.1.0
+    blood pkg add github:heyjawrsh/supervise@v0.1.0 --caps Clock,Fs,Process
 
-Add `--caps Clock,Fs,Process` to that line. Blood will not compile a package that needs the clock, files and child processes until your project grants them.
+The `--caps` flag grants the clock, files and child processes, which the package needs.
 
 ```blood
 namespace app
