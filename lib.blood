@@ -40,8 +40,8 @@ priv const POLL_NS: u64 = 10_000_000
 /// The most a pipe holds on macOS.
 priv const PIPE_BYTES: u64 = 65536
 
-/// How long to wait for the group to disappear after SIGKILL.
-priv const REAP_NS: u64 = 400_000_000
+/// How long the group may take to die after SIGKILL. It normally takes milliseconds.
+priv const DEATH_NS: u64 = 5_000_000_000
 
 /// Runs `cmd` to its end, or stops it at `options.timeout`, and reports what happened.
 ///
@@ -49,10 +49,10 @@ priv const REAP_NS: u64 = 400_000_000
 /// merged and read here, so `cmd.stdout`, `cmd.stderr` and `cmd.timeout_ns` are ignored.
 ///
 /// At the limit the whole group gets SIGTERM, and SIGKILL once `options.grace` has passed. When
-/// `run` returns or fails, everything left in the group has been killed.
+/// `run` returns, everything left in the group has been killed and is no longer running.
 ///
-/// Fails if the log cannot be opened, in which case the child never starts, or if the program
-/// cannot be started.
+/// Fails if the log cannot be opened, in which case the child never starts, if the program cannot
+/// be started, or if writing the log, reading the output or stopping the group goes wrong.
 pub fn run(cmd: std.sys.Command, options: Options) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let log: Option<std.os.Fd> = if options.log is .Some(path) { .Some(std.sys.Fs.open(path, .Truncate)?) } else { .None }
     let report = try run_logged(cmd, options, log)
@@ -144,10 +144,25 @@ priv fn read_output(mut child: std.sys.IoChild, mut output: Output, tail_bytes: 
     true
 }
 
-/// Sends SIGKILL until no process in the group is still running.
+/// Sends SIGKILL until every process in the group has ended, which also catches one that was
+/// started while the signal went round. Fails if the system cannot end one of them.
 priv fn kill_group(group: u32) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + REAP_NS
-    while signal_group(group, "-KILL")? && std.sys.Clock.now() < deadline { std.time.sleep(std.time.millis(1)) }
+    let deadline = std.sys.Clock.now() + DEATH_NS
+    while signal_group(group, "-KILL")? || is_exiting(group)? {
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, "process group $group") }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// Answers whether `ps` still lists a process in the group, other than a zombie. One that is
+/// exiting takes no more signals but can hold its files and ports for some milliseconds.
+priv fn is_exiting(group: u32) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let ps = std.sys.command("/bin/ps")
+    ps.args = ["-o", "stat=", "-g", "$group"]
+    for state in std.sys.Process.run_status(ps)?.stdout.lines() {
+        if !state.starts_with("Z") { return true }
+    }
+    false
 }
 
 /// Answers whether the group had a running process to signal.
