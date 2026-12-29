@@ -1,0 +1,329 @@
+namespace supervise
+
+// Rule 1: start
+
+test "the child reads an empty stdin and leads its own group" {
+    provide { std.sys.Host } {
+        let report = run(sh(r"cat; echo $$; ps -o pgid= -p $$"), .{})?
+        let lines = text(report.tail).lines()
+        assert lines.len() == 2
+        assert lines[0].trim() == lines[1].trim()
+    }
+}
+
+test "stdout and stderr arrive merged and in order" {
+    provide { std.sys.Host } {
+        let report = run(sh("echo a; echo b >&2; echo c; echo d >&2"), .{})?
+        assert text(report.tail) == "a\nb\nc\nd\n"
+    }
+}
+
+test "args, cwd and env apply as given" {
+    provide { std.sys.Host } {
+        let cmd = sh(r#"printf '%s|' "$@"; pwd; echo "$COLOR"; echo "${HOME-unset}""#)
+        cmd.args.push("sh")
+        cmd.args.push("a b")
+        cmd.args.push("")
+        cmd.args.push("*")
+        cmd.cwd = "/usr/bin"
+        cmd.env = .Some(["COLOR=red", "PATH=/usr/bin:/bin"])
+        assert text(run(cmd, .{})?.tail) == "a b||*|/usr/bin\nred\nunset\n"
+    }
+}
+
+test "the command's own streams and time budget are ignored" {
+    provide { std.sys.Host } {
+        let cmd = sh("echo a; sleep 0.1; echo b >&2")
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        cmd.timeout_ns = 20_000_000
+        let report = run(cmd, .{})?
+        assert report.outcome == .Exited { exit: .Code { code: 0 } }
+        assert text(report.tail) == "a\nb\n"
+    }
+}
+
+// Rules 2 and 3: log, tail and count
+
+test "the log is emptied before the child starts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("supervise")?
+        defer std.r#test.TempDir.close(move dir)?
+        let log = dir.join("log")?
+        std.sys.write_text(log, "old text that is longer than the new text")?
+        let cmd = sh(r#"[ -e "$1" ] && [ ! -s "$1" ] && echo empty"#)
+        cmd.args.push("sh")
+        cmd.args.push(log.clone())
+        let report = run(cmd, .{ log: .Some(log.clone()) })?
+        assert text(report.tail) == "empty\n"
+        assert std.sys.Fs.read_text(log)? == "empty\n"
+    }
+}
+
+test "a log that cannot be opened fails before the child starts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("supervise")?
+        defer std.r#test.TempDir.close(move dir)?
+        let marker = dir.join("ran")?
+        for log in [dir.join("missing/log")?, dir.path().clone()] {
+            let cmd = std.sys.command("/usr/bin/touch")
+            cmd.args.push(marker.clone())
+            let result = try run(cmd, .{ log: .Some(log.clone()) })
+            assert result is .Err(_)
+        }
+        // Long enough for a child started by mistake to leave its mark.
+        let _ = run(sh("sleep 0.1"), .{})?
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "several megabytes of binary output are logged byte for byte" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("supervise")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = noise(5_000_003)
+        std.sys.Fs.write(dir.join("data")?, data)?
+        let cmd = std.sys.command("/bin/cat")
+        cmd.args.push(dir.join("data")?)
+        for tail_bytes in [0u64, 1, 4097, 65536, 5_000_002, 5_000_003, std.u64.MAX] {
+            let report = run(cmd, .{ log: .Some(dir.join("log")?), tail_bytes })?
+            assert report.bytes == data.len()
+            assert std.sys.Fs.read(dir.join("log")?)? == data
+            let kept = std.num.min(tail_bytes, data.len())
+            assert report.tail == data[data.len() - kept..].to_vec()
+        }
+    }
+}
+
+test "a silent child leaves an empty log and tail" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("supervise")?
+        defer std.r#test.TempDir.close(move dir)?
+        let report = run(sh("exit 0"), .{ log: .Some(dir.join("log")?) })?
+        assert report.bytes == 0
+        assert report.tail.is_empty()
+        assert std.sys.Fs.read(dir.join("log")?)?.is_empty()
+    }
+}
+
+// Rule 4: normal end
+
+test "the exit code or signal is the child's own" {
+    provide { std.sys.Host } {
+        for code in [0u8, 1u8, 7u8, 143u8, 255u8] {
+            let report = run(sh("exit $code"), .{ timeout: .Some(std.time.seconds(20)) })?
+            assert report.outcome == .Exited { exit: .Code { code } }
+        }
+        for number in [6u8, 9u8, 15u8] {
+            let report = run(sh("kill -$number $$$$"), .{})?
+            assert report.outcome == .Exited { exit: .Signal { number } }
+        }
+    }
+}
+
+test "a child that closes its output is still waited for" {
+    provide { std.sys.Host } {
+        let report = run(sh("echo a; exec >&- 2>&-; sleep 0.3; exit 3"), .{})?
+        assert report.outcome == .Exited { exit: .Code { code: 3 } }
+        assert text(report.tail) == "a\n"
+        assert took(report, 300)
+        let late = run(sh("exec >&- 2>&-; sleep 20"), .{ timeout: .Some(std.time.millis(200)) })?
+        assert late.outcome == .TimedOut { exit: .Signal { number: 15 }, killed: false }
+        assert took(late, 200)
+    }
+}
+
+test "no output is lost when the grace period is zero" {
+    provide { std.sys.Host } {
+        for _ in 0..20 {
+            let report = run(sh("head -c 60000 /dev/zero"), .{ grace: std.time.millis(0) })?
+            assert report.bytes == 60000
+        }
+    }
+}
+
+// Rules 5 and 6: limit and grace
+
+test "SIGTERM comes at the limit and not before" {
+    provide { std.sys.Host } {
+        let report = run(sh("trap 'exit 7' TERM; sleep 20"), .{ timeout: .Some(std.time.millis(300)) })?
+        assert report.outcome == .TimedOut { exit: .Code { code: 7 }, killed: false }
+        assert took(report, 300)
+        let plain = run(sleeper(), .{ timeout: .Some(std.time.millis(300)) })?
+        assert plain.outcome == .TimedOut { exit: .Signal { number: 15 }, killed: false }
+        assert took(plain, 300)
+    }
+}
+
+test "a child that cleans up on SIGTERM finishes and is logged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("supervise")?
+        defer std.r#test.TempDir.close(move dir)?
+        let report = run(sh("trap 'echo cleaning; sleep 0.3; echo clean; exit 4' TERM; echo up; sleep 20"), .{
+            timeout: .Some(std.time.millis(300)), grace: std.time.seconds(10), log: .Some(dir.join("log")?),
+        })?
+        assert report.outcome == .TimedOut { exit: .Code { code: 4 }, killed: false }
+        // The shell may also say that its `sleep` was terminated.
+        assert text(report.tail).starts_with("up\n")
+        assert text(report.tail).ends_with("cleaning\nclean\n")
+        assert std.sys.Fs.read(dir.join("log")?)? == report.tail
+        assert took(report, 600)
+    }
+}
+
+test "a child that ignores SIGTERM is killed after the grace period" {
+    provide { std.sys.Host } {
+        let report = run(sh("trap '' TERM; echo up; exec sleep 20"), .{
+            timeout: .Some(std.time.millis(200)), grace: std.time.millis(300),
+        })?
+        assert report.outcome == .TimedOut { exit: .Signal { number: 9 }, killed: true }
+        assert text(report.tail) == "up\n"
+        assert took(report, 500)
+    }
+}
+
+test "a zero grace period kills at the limit without SIGTERM" {
+    provide { std.sys.Host } {
+        let report = run(sh("trap 'echo term; exit 0' TERM; echo up; while :; do sleep 0.02; done"), .{
+            timeout: .Some(std.time.millis(300)), grace: std.time.millis(0),
+        })?
+        assert report.outcome == .TimedOut { exit: .Signal { number: 9 }, killed: true }
+        assert text(report.tail) == "up\n"
+        assert took(report, 300)
+    }
+}
+
+test "a child that never stops writing is stopped on time" {
+    provide { std.sys.Host } {
+        let report = run(std.sys.command("/usr/bin/yes"), .{ timeout: .Some(std.time.millis(200)) })?
+        assert report.outcome == .TimedOut { exit: .Signal { number: 15 }, killed: false }
+        assert report.bytes > 65536
+        assert report.tail.len() == 65536
+        assert took(report, 200)
+    }
+}
+
+// Rules 7, 8 and 9: leftovers
+
+test "output from a leftover process is read until the stream ends" {
+    provide { std.sys.Host } {
+        let report = run(sh("(sleep 0.3; echo late) & echo now"), .{ timeout: .Some(std.time.millis(100)) })?
+        assert report.outcome == .Exited { exit: .Code { code: 0 } }
+        assert text(report.tail) == "now\nlate\n"
+        assert took(report, 300)
+    }
+}
+
+test "a leftover holding the stream open is killed after the grace period" {
+    provide { std.sys.Host } {
+        let report = run(sh("$STUBBORN & sleep 0.1; exit 5"), .{ grace: std.time.millis(300) })?
+        assert report.outcome == .Exited { exit: .Code { code: 5 } }
+        assert took(report, 400)
+        assert is_gone(text(report.tail))?
+    }
+}
+
+test "a leftover that never stops writing is stopped on time" {
+    provide { std.sys.Host } {
+        let report = run(sh("yes & exit 0"), .{ grace: std.time.millis(200) })?
+        assert report.outcome == .Exited { exit: .Code { code: 0 } }
+        assert took(report, 200)
+    }
+}
+
+test "a quiet leftover is killed at once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("supervise")?
+        defer std.r#test.TempDir.close(move dir)?
+        let cmd = sh("$STUBBORN > pid 2>&1 & sleep 0.1")
+        cmd.cwd = dir.path().clone()
+        let report = run(cmd, .{ grace: std.time.seconds(10) })?
+        assert report.outcome == .Exited { exit: .Code { code: 0 } }
+        assert took(report, 100)
+        assert is_gone(std.sys.Fs.read_text(dir.join("pid")?)?)?
+    }
+}
+
+test "a grandchild that ignores SIGTERM is dead after a timeout" {
+    provide { std.sys.Host } {
+        let left = run(sh("$STUBBORN & sleep 20"), .{
+            timeout: .Some(std.time.millis(300)), grace: std.time.millis(300),
+        })?
+        assert left.outcome == .TimedOut { exit: .Signal { number: 15 }, killed: false }
+        assert took(left, 600)
+        assert is_gone(text(left.tail))?
+        let both = run(sh("trap '' TERM; $STUBBORN & wait"), .{
+            timeout: .Some(std.time.millis(300)), grace: std.time.millis(0),
+        })?
+        assert both.outcome == .TimedOut { exit: .Signal { number: 9 }, killed: true }
+        assert took(both, 300)
+        assert is_gone(text(both.tail))?
+    }
+}
+
+// Rule 10: elapsed
+
+test "elapsed is the wall time of the run" {
+    provide { std.sys.Host } {
+        let before = std.sys.Clock.now()
+        let report = run(sh("sleep 0.2"), .{})?
+        assert report.elapsed.ns.to_u64() <= std.sys.Clock.now() - before
+        assert took(report, 200)
+    }
+}
+
+// Rule 11: start failure
+
+test "a program that cannot be started fails" {
+    provide { std.sys.Host } {
+        assert (try run(std.sys.command("/no/such/program"), .{})) is .Err(_)
+        assert (try run(std.sys.command("no-such-program-here"), .{})) is .Err(_)
+        assert (try run(std.sys.command("/etc/hosts"), .{})) is .Err(_)
+    }
+}
+
+/// Prints its process id, then ignores SIGTERM for longer than any test runs.
+priv const STUBBORN: str = r#"sh -c 'trap "" TERM; echo $$; exec sleep 20'"#
+
+priv fn sh(script: str) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone()]
+    cmd
+}
+
+priv fn sleeper() -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sleep")
+    cmd.args = ["20"]
+    cmd
+}
+
+priv fn text(bytes: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Whether the run lasted at least `ms` and less than half a second more.
+priv fn took(report: Report, ms: i64) -> bool {
+    let ns = report.elapsed.ns
+    ns >= ms * 1_000_000 && ns < (ms + 500) * 1_000_000
+}
+
+/// Whether `output` is the id of a process that has stopped running.
+priv fn is_gone(output: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let pid: Option<u64> = try std.num.parse_u64(output.trim())
+    let .Some(id) = pid else { return false }
+    let ps = std.sys.command("/bin/ps")
+    ps.args = ["-o", "stat=", "-p", "$id"]
+    let state = std.sys.Process.run_status(ps)?.stdout
+    state.trim().is_empty() || state.starts_with("Z")
+}
+
+/// Bytes with no short period, so lost, repeated or reordered blocks show.
+priv fn noise(len: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    let x: u64 = 1
+    for _ in 0..len {
+        x = x * 48271 % 2147483647
+        bytes.push((x % 256).to_u8())
+    }
+    bytes
+}
