@@ -127,7 +127,7 @@ test "a child that closes its output is still waited for" {
         assert report.outcome == .Exited { exit: .Code { code: 3 } }
         assert text(report.tail) == "a\n"
         assert took(report, 300)
-        let late = run(sh("exec >&- 2>&-; sleep 20"), .{ timeout: .Some(std.time.millis(200)) })?
+        let late = run(sh("exec >&- 2>&-; exec sleep 20"), .{ timeout: .Some(std.time.millis(200)) })?
         assert late.outcome == .TimedOut { exit: .Signal { number: 15 }, killed: false }
         assert took(late, 200)
     }
@@ -146,7 +146,7 @@ test "no output is lost when the grace period is zero" {
 
 test "SIGTERM comes at the limit and not before" {
     provide { std.sys.Host } {
-        let report = run(sh("trap 'exit 7' TERM; sleep 20"), .{ timeout: .Some(std.time.millis(300)) })?
+        let report = run(sh("trap 'exit 7' TERM; $NAP"), .{ timeout: .Some(std.time.millis(300)) })?
         assert report.outcome == .TimedOut { exit: .Code { code: 7 }, killed: false }
         assert took(report, 300)
         let plain = run(sleeper(), .{ timeout: .Some(std.time.millis(300)) })?
@@ -159,7 +159,7 @@ test "a child that cleans up on SIGTERM finishes and is logged" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("supervise")?
         defer std.r#test.TempDir.close(move dir)?
-        let report = run(sh("trap 'echo cleaning; sleep 0.3; echo clean; exit 4' TERM; echo up; sleep 20"), .{
+        let report = run(sh("trap 'echo cleaning; sleep 0.3; echo clean; exit 4' TERM; echo up; $NAP"), .{
             timeout: .Some(std.time.millis(300)), grace: std.time.seconds(10), log: .Some(dir.join("log")?),
         })?
         assert report.outcome == .TimedOut { exit: .Code { code: 4 }, killed: false }
@@ -184,7 +184,7 @@ test "a child that ignores SIGTERM is killed after the grace period" {
 
 test "a zero grace period kills at the limit without SIGTERM" {
     provide { std.sys.Host } {
-        let report = run(sh("trap 'echo term; exit 0' TERM; echo up; while :; do sleep 0.02; done"), .{
+        let report = run(sh("trap 'echo term; exit 0' TERM; echo up; $NAP"), .{
             timeout: .Some(std.time.millis(300)), grace: std.time.millis(0),
         })?
         assert report.outcome == .TimedOut { exit: .Signal { number: 9 }, killed: true }
@@ -244,9 +244,36 @@ test "a quiet leftover is killed at once" {
     }
 }
 
+test "a leftover has let go of its files when run returns" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("supervise")?
+        defer std.r#test.TempDir.close(move dir)?
+        let cmd = sh("perl -e '$HOLD' > /dev/null 2>&1 & until [ -e ready ]; do sleep 0.01; done")
+        cmd.cwd = dir.path().clone()
+        for _ in 0..3 {
+            let _ = run(cmd, .{})?
+            let lock = std.sys.Fs.open(dir.join("lock")?, .ReadWrite)?
+            defer std.sys.Fs.close(move lock)?
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            std.sys.Fs.remove(dir.join("ready")?)?
+        }
+    }
+}
+
+test "SIGTERM reaches the whole group" {
+    provide { std.sys.Host } {
+        let script = "(trap 'echo inner; exit' TERM; $NAP) & trap 'wait; echo outer; exit 4' TERM; $NAP"
+        let report = run(sh(script), .{ timeout: .Some(std.time.millis(300)) })?
+        assert report.outcome == .TimedOut { exit: .Code { code: 4 }, killed: false }
+        assert text(report.tail).contains("inner\n")
+        assert text(report.tail).ends_with("outer\n")
+        assert took(report, 300)
+    }
+}
+
 test "a grandchild that ignores SIGTERM is dead after a timeout" {
     provide { std.sys.Host } {
-        let left = run(sh("$STUBBORN & sleep 20"), .{
+        let left = run(sh("$STUBBORN & exec sleep 20"), .{
             timeout: .Some(std.time.millis(300)), grace: std.time.millis(300),
         })?
         assert left.outcome == .TimedOut { exit: .Signal { number: 15 }, killed: false }
@@ -281,6 +308,13 @@ test "a program that cannot be started fails" {
         assert (try run(std.sys.command("/etc/hosts"), .{})) is .Err(_)
     }
 }
+
+/// Runs until the shell itself is stopped. A single `sleep 20` would not do: SIGTERM can reach the
+/// `sleep` first, and then the shell gets to the end of its script before its own SIGTERM.
+priv const NAP: str = "while :; do sleep 0.02; done"
+
+/// Locks a file, and fills enough memory that the process takes a while to exit.
+priv const HOLD: str = r#"open(L, ">lock"); flock(L, 2); $x = "a" x 2e8; open(R, ">ready"); sleep 20"#
 
 /// Prints its process id, then ignores SIGTERM for longer than any test runs.
 priv const STUBBORN: str = r#"sh -c 'trap "" TERM; echo $$; exec sleep 20'"#
