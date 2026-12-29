@@ -1,0 +1,88 @@
+namespace driver
+
+/// A command line the gate got wrong. Never the library's fault.
+priv fn usage(why: str) -> Bad { Bad { why: why.clone() } }
+
+pub struct Bad { pub why: str }
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn print_defaults() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let o = supervise.Options {}
+    let timeout = if o.timeout is .Some(t) { "${t.ns}" } else { "none" }
+    let log = if o.log is .Some(p) { p.clone() } else { "none" }
+    std.sys.Stdio.write_out("timeout=$timeout\ngrace=${o.grace.ns}\nlog=$log\ntail_bytes=${o.tail_bytes}\ndone\n")?
+}
+
+/// `driver defaults`, or
+/// `driver run [--timeout-ms N] [--grace-ms N] [--log PATH] [--tail N] [--cwd DIR] [--env K=V]... [--no-env] -- PROGRAM ARG...`.
+/// Prints `key=value` lines and then `done`. Wall-clock times are nanoseconds since 1970.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "defaults" {
+            print_defaults()?
+            return
+        }
+        if args.len() == 0 || args[0] != "run" { fail usage("want run or defaults") }
+        let options = supervise.Options {}
+        let cwd = ""
+        let env: Vec<str> = []
+        let set_env = false
+        let i: u64 = 1
+        while args[i] != "--" {
+            let flag = args[i].clone()
+            if flag == "--no-env" {
+                set_env = true
+                i += 1
+                continue
+            }
+            let value = args[i + 1].clone()
+            i += 2
+            if flag == "--timeout-ms" {
+                options.timeout = .Some(std.time.millis(std.num.parse_i64(value)?))
+            } else if flag == "--grace-ms" {
+                options.grace = std.time.millis(std.num.parse_i64(value)?)
+            } else if flag == "--log" {
+                options.log = .Some(value)
+            } else if flag == "--tail" {
+                options.tail_bytes = std.num.parse_u64(value)?
+            } else if flag == "--cwd" {
+                cwd = value
+            } else if flag == "--env" {
+                env.push(value)
+                set_env = true
+            } else {
+                fail usage("unknown flag $flag")
+            }
+        }
+        let cmd = std.sys.command(args[i + 1])
+        for n in (i + 2)..args.len() { std.sys.arg(mut cmd, args[n]) }
+        if cwd != "" { std.sys.in_dir(mut cmd, cwd) }
+        if set_env { cmd.env = .Some(env) }
+
+        let called = std.sys.Clock.wall().ns
+        let result = try supervise.run(cmd, options)
+        let returned = std.sys.Clock.wall().ns
+
+        let out = "called=$called\nreturned=$returned\npid=${std.sys.Process.pid()}\n"
+        match result {
+            .Ok(r) => {
+                match r.outcome {
+                    .Exited { exit } => { out.push("outcome=Exited\nexit=${exit_text(exit)}\n") }
+                    .TimedOut { exit, killed } => { out.push("outcome=TimedOut\nexit=${exit_text(exit)}\nkilled=$killed\n") }
+                }
+                out.push("bytes=${r.bytes}\nelapsed=${r.elapsed.ns}\ntail=${std.enc.hex_str(r.tail)}\n")
+            }
+            .Err(std.sys.IoError { kind, path }) => { out.push("outcome=IoError\nerror=$kind $path\n") }
+        }
+        out.push("done\n")
+        std.sys.Stdio.write_out(out)?
+    }
+}
